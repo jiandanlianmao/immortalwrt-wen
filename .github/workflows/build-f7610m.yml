@@ -1,0 +1,229 @@
+name: Build PonWrt F7610M0 bypass firmware + BootWeb
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "czghzh/immortalwrt-wen ref (commit/branch) to build"
+        required: false
+        default: "1b6c69f6375844ca2cf42c6a32ad1208d5383f78"
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/build-f7610m.yml"
+      - "overlay/**"
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: PonWrt firmware (zte_f7610m0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      UPSTREAM_REF: ${{ inputs.upstream_ref || '1b6c69f6375844ca2cf42c6a32ad1208d5383f78' }}
+    steps:
+      - name: Checkout build repo (overlay + workflow)
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Checkout PonWrt upstream source (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: czghzh/immortalwrt-wen
+          ref: ${{ env.UPSTREAM_REF }}
+          path: openwrt
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /usr/local/lib/heroku /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Install build dependencies (upstream README list)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd jq file
+
+      - name: Cache downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            .ccache
+          key: ponwrt-dl-ccache-${{ env.UPSTREAM_REF }}
+          restore-keys: |
+            ponwrt-dl-ccache-
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config (zte_f7610m0 + OpenClash bypass set)
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zx279131=y
+          CONFIG_TARGET_zx279131_generic=y
+          CONFIG_TARGET_zx279131_generic_DEVICE_zte_f7610m0=y
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-i18n-openclash-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_dnsmasq-full=y
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_bash=y
+          EOF
+          make defconfig
+
+      - name: Verify key packages really selected
+        working-directory: openwrt
+        run: |
+          fail=0
+          for sym in \
+            CONFIG_TARGET_zx279131_generic_DEVICE_zte_f7610m0 \
+            CONFIG_PACKAGE_luci-app-openclash \
+            CONFIG_PACKAGE_dnsmasq-full \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_luci \
+            CONFIG_PACKAGE_curl ; do
+            if grep -q "^${sym}=y" .config; then
+              echo "OK  ${sym}=y"
+            else
+              echo "MISSING  ${sym} (not =y in .config)"
+              grep -E "^#? ?${sym}[= ]" .config || echo "  (symbol absent entirely)"
+              fail=1
+            fi
+          done
+          if grep -q "^CONFIG_PACKAGE_dnsmasq=y" .config; then
+            echo "MISSING  plain dnsmasq still selected, dnsmasq-full replacement failed"
+            fail=1
+          else
+            echo "OK  plain dnsmasq not selected"
+          fi
+          grep -E "^CONFIG_PACKAGE_luci-i18n-openclash" .config || echo "WARN luci-i18n-openclash-zh-cn not selected (non-fatal)"
+          exit $fail
+
+      - name: Install overlay (WiFi off by default, OpenClash watchdog)
+        run: |
+          mkdir -p openwrt/files
+          cp -a build-repo/overlay/. openwrt/files/
+          chmod +x openwrt/files/etc/uci-defaults/99-f7610m-bypass \
+                   openwrt/files/etc/init.d/openclash-watchdog \
+                   openwrt/files/usr/bin/openclash-watchdog
+          find openwrt/files -type f | sort
+
+      - name: Pre-bake mihomo core + Country.mmdb (no secrets, public downloads)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p openwrt/files/etc/openclash/core
+          url=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^mihomo-linux-arm64-v[0-9]+\\.[0-9]+\\.[0-9]+\\.gz$")) | .browser_download_url' \
+            | head -n 1)
+          echo "mihomo core: $url"
+          test -n "$url"
+          curl -fsSL "$url" -o /tmp/mihomo.gz
+          gunzip -c /tmp/mihomo.gz > openwrt/files/etc/openclash/core/clash_meta
+          chmod +x openwrt/files/etc/openclash/core/clash_meta
+          file openwrt/files/etc/openclash/core/clash_meta
+          curl -fsSL "https://testingcf.jsdelivr.net/gh/alecthw/mmdb_china_ip_list@release/lite/Country.mmdb" \
+            -o openwrt/files/etc/openclash/Country.mmdb \
+            || echo "WARN Country.mmdb download failed, OpenClash will fetch it on first run"
+          ls -lh openwrt/files/etc/openclash/ openwrt/files/etc/openclash/core/
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8 || make download -j1 V=s
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+          df -h
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          cp -v openwrt/bin/targets/zx279131/generic/*-factory-ubi.bin out/ 2>/dev/null || true
+          cp -v openwrt/bin/targets/zx279131/generic/*-sysupgrade.bin out/ 2>/dev/null || true
+          cp -v openwrt/bin/targets/zx279131/generic/sha256sums out/ 2>/dev/null || true
+          cp -v openwrt/bin/targets/zx279131/generic/*.manifest out/ 2>/dev/null || true
+          cp -v openwrt/.config out/f7610m0.config 2>/dev/null || true
+          ls -lh out/ || true
+          (cd out && sha256sum -- * 2>/dev/null | tee SHA256SUMS.txt) || true
+          {
+            echo "## PonWrt zte_f7610m0 firmware"
+            echo ""
+            echo '```'
+            ls -lh out/ 2>/dev/null || true
+            cat out/SHA256SUMS.txt 2>/dev/null || true
+            echo '```'
+            echo ""
+            echo "> Do NOT flash until the F7610M partition table is verified against F7610M0 via Telnet and all factory partitions are backed up."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-zte_f7610m0-firmware
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  bootweb:
+    name: BootWeb Windows flasher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout BootWeb upstream
+        uses: actions/checkout@v4
+        with:
+          repository: czghzh/BootWeb
+          path: BootWeb
+
+      - name: Install cross compilers
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential python3 gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64 zip file
+
+      - name: Build dist
+        working-directory: BootWeb
+        run: |
+          make dist
+          ls -lhR dist/
+
+      - name: Upload BootWeb artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootweb-flasher
+          path: BootWeb/dist/
+          if-no-files-found: warn
+          retention-days: 30
