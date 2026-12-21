@@ -1,0 +1,5 @@
+config watchdog 'main'
+	option enabled '1'
+	option interval '60'
+	option grace '180'
+	option max_restarts '3'

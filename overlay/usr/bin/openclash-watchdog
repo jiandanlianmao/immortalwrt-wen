@@ -1,0 +1,52 @@
+#!/bin/sh
+# Conservative OpenClash watchdog for bypass-router use.
+#
+# Only acts when OpenClash is enabled in UCI but the mihomo core process is
+# gone. Restarts OpenClash up to max_restarts times; if the core still does
+# not stay up, stops OpenClash and disables it in UCI so transparent proxy
+# rules are removed and traffic forwards directly to the main router
+# (domestic access keeps working). Re-enable OpenClash in LuCI to recover.
+# Does nothing while the user has OpenClash disabled.
+# Disable entirely with: uci set f7610m_watchdog.main.enabled=0; uci commit
+
+enabled=$(uci -q get f7610m_watchdog.main.enabled)
+[ "$enabled" = "0" ] && exit 0
+
+interval=$(uci -q get f7610m_watchdog.main.interval)
+grace=$(uci -q get f7610m_watchdog.main.grace)
+max_restarts=$(uci -q get f7610m_watchdog.main.max_restarts)
+[ -n "$interval" ] || interval=60
+[ -n "$grace" ] || grace=180
+[ -n "$max_restarts" ] || max_restarts=3
+
+fails=0
+sleep "$grace"
+
+while true; do
+	oc_enabled=$(uci -q get openclash.config.enable)
+	if [ "$oc_enabled" != "1" ]; then
+		fails=0
+		sleep "$interval"
+		continue
+	fi
+
+	if pidof clash_meta >/dev/null 2>&1 || pidof clash >/dev/null 2>&1; then
+		fails=0
+		sleep "$interval"
+		continue
+	fi
+
+	fails=$((fails + 1))
+	logger -t openclash-watchdog "mihomo core not running (check $fails/$max_restarts)"
+	if [ "$fails" -le "$max_restarts" ]; then
+		/etc/init.d/openclash restart
+		sleep "$grace"
+	else
+		logger -t openclash-watchdog "core keeps dying; stopping OpenClash, degrading to plain forwarding"
+		/etc/init.d/openclash stop
+		uci -q set openclash.config.enable='0'
+		uci -q commit openclash
+		fails=0
+		sleep "$interval"
+	fi
+done
